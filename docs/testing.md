@@ -1,171 +1,140 @@
 # Testing & Validation Process
 
-This repository defines a 3-tier testing process for container and Kubernetes workloads, alongside static IaC validation checks.
-
-```text
-┌─────────────────────────┐     ┌─────────────────────────┐     ┌─────────────────────────┐
-│ Tier 1: Local Container │ ──> │ Tier 2: Podman Play     │ ──> │ Tier 3: K8s Cluster     │
-│ Fast local prototyping  │     │ Validate K8s manifests  │     │ Live Helm verification  │
-│ (compose.yml)           │     │ (podman play kube)      │     │ (helm install)          │
-└─────────────────────────┘     └─────────────────────────┘     └─────────────────────────┘
-```
+This repository validates the MetalLB Helm chart through static IaC checks, offline Helm template inspection, and live Kubernetes cluster verification.
 
 ---
 
-## Static Checks (`hk` & Trivy)
+## 1. Static Checks (`hk`, Helm Lint & Trivy)
 
 Run all linters, secret scans, Helm lint, and Trivy IaC misconfiguration checks locally:
 
 ```sh
+mise run helm-d
 mise run hk
 mise run trivy-config
 ```
 
 ---
 
-## Tier 1: Local Container Validation (`compose.yml`)
+## 2. Offline Template Verification
 
-The [`compose.yml`](../compose.yml) configuration runs the service container locally using Podman Compose:
-
-```sh
-# Start container in detached mode
-mise run compose
-# or: podman compose up -d
-
-# View container logs
-mise run logs
-# or: podman compose logs -f
-
-# Verify connectivity
-curl http://localhost:8080
-
-# Stop container
-mise run down
-# or: podman compose down
-```
-
-**What this verifies:**
-- Unprivileged user execution without host root privileges.
-- Unprivileged port binding on port `8080`.
-- Health check verification and local volume mount handling.
-
----
-
-## Tier 2: Local Kubernetes Manifest Testing (`mise run play`)
-
-Before deploying to an actual Kubernetes cluster, test the rendered Kubernetes manifests locally using Podman's built-in `play kube` feature:
+Render both the base MetalLB installation and the full L2 configuration to verify DHI images, security contexts, and CRDs before touching a cluster:
 
 ```sh
-# Render templates and play Kubernetes manifests locally
-mise run play
-
-# Teardown the played pod and resources
-mise run play-d
-```
-
-**How `mise run play` works:**
-1. Triggers the dependent task `mise run helm-t`, which executes:
-   ```sh
-   helm dependency build deploy/helm/
-   helm template test deploy/helm/ > rendered.yaml
-   ```
-2. Executes `podman play kube rendered.yaml --publish-all`, which:
-   - Reads the multi-document Kubernetes YAML (`Deployment`, `Service`).
-   - Creates a local Podman pod matching the Kubernetes `Deployment` specification.
-   - Applies the pod's `securityContext` (`runAsNonRoot: true`, `readOnlyRootFilesystem: true`, capabilities drop, seccomp profile).
-   - Exposes container port `8080`.
-
-**Inspecting the local play deployment:**
-```sh
-# View running pods created by play kube
-podman pod ps
-
-# View container status within the pod
-podman ps --filter "pod=lab-service"
-
-# Verify service response
-curl http://localhost:8080
-
-# Check container logs within the pod
-podman logs -f lab-service-pod-lab-service
-```
-
-**Teardown:**
-```sh
-mise run play-d
-# or: podman play kube rendered.yaml --down
-```
-
----
-
-## Tier 3: Cluster Deployment & Testing on Kubernetes (`mise run helm-i`)
-
-The final phase validates the workload on a live Kubernetes cluster, testing real-world Pod Security Admission (PSA) enforcement, network routing, and container startup under production constraints.
-
-### 1. Cluster Prerequisites & Configuration
-
-Ensure your `kubectl` context points to your Kubernetes cluster:
-```sh
-kubectl config current-context
-```
-
-Verify that the target namespace enforces the `restricted` Pod Security Standard:
-```sh
-kubectl get ns default --show-labels
-# Should include:
-# pod-security.kubernetes.io/enforce=restricted
-# pod-security.kubernetes.io/enforce-version=latest
-```
-
-### 2. Linting & Template Validation
-
-Run the linter and inspect the generated manifests before cluster deployment:
-```sh
-mise run helm-l
+# Render default manifests
 mise run helm-t
+
+# Render with namespace PSA labels and L2 IPAddressPool/L2Advertisement enabled
+helm template metallb deploy/helm/ \
+  --namespace metallb-system \
+  --set namespace.create=true \
+  --set config.enabled=true > rendered.yaml
 ```
 
-### 3. Deploying to the Cluster
+Verify that only DHI images are referenced and FRR is disabled:
 
-Install the Helm chart release:
 ```sh
-mise run helm-i
-# or: helm install test deploy/helm/
+grep "image:" rendered.yaml
+# Expected:
+#   image: dhi.io/metallb-speaker:0.16.2-debian13
+#   image: dhi.io/metallb-controller:0.16.2-debian13
 ```
 
-### 4. Verifying PSS Compliance & Health
+---
 
-Check the pod status and verify that Kubernetes Pod Security Admission (PSA) allowed the pod to run:
+## 3. Live Cluster Verification
+
+### Verify Namespace PSA Labels
 
 ```sh
-# Check pod deployment status
-kubectl get pods -l app=lab-service
+kubectl get ns metallb-system --show-labels
+# Expected:
+# pod-security.kubernetes.io/enforce=privileged
 
-# Inspect pod details and events for security policy rejections
-kubectl describe pod -l app=lab-service
+kubectl get ns default --show-labels
+# Application namespaces remain:
+# pod-security.kubernetes.io/enforce=restricted
 ```
 
-> [!TIP]
-> If your namespace enforces the `restricted` Pod Security Standard and there are non-compliant settings (such as missing `runAsNonRoot` or un-dropped capabilities), `kubectl describe pod` will show warning events from the `pod-security` admission controller.
+### Verify MetalLB Pods & L2 Resources
 
-Check the application logs:
 ```sh
-kubectl logs -l app=lab-service -f
+kubectl -n metallb-system get pods -o wide
+kubectl -n metallb-system get ipaddresspools,l2advertisements
 ```
 
-Verify service access via port-forwarding:
-```sh
-# Forward port 8080 from the cluster pod
-kubectl port-forward svc/lab-service 8080:8080
+### Verify a `LoadBalancer` Service in a `restricted` Namespace
 
-# In a separate shell, test HTTP response
-curl http://localhost:8080
+Deploy a `restricted`-compliant test service in a `restricted` namespace and confirm MetalLB assigns an external IP from your `IPAddressPool`:
+
+```sh
+kubectl apply -f - <<'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: metallb-test
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: metallb-test
+  template:
+    metadata:
+      labels:
+        app: metallb-test
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: nginx
+          image: dhi.io/nginx:1.30.9-debian13
+          ports:
+            - containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: cache
+              mountPath: /var/cache/nginx
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: cache
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: metallb-test
+  namespace: default
+spec:
+  type: LoadBalancer
+  selector:
+    app: metallb-test
+  ports:
+    - port: 80
+      targetPort: 8080
+EOF
+
+kubectl get svc metallb-test -w
 ```
 
-### 5. Uninstalling from the Cluster
+Once `EXTERNAL-IP` is populated from your homelab pool, test connectivity from another host on your LAN:
 
-When testing is complete, clean up the release:
 ```sh
-mise run helm-u
-# or: helm uninstall test
+curl -I http://<EXTERNAL-IP>
+```
+
+Clean up the test workload when finished:
+
+```sh
+kubectl delete deployment metallb-test && kubectl delete service metallb-test
 ```

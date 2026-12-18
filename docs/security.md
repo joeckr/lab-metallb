@@ -1,57 +1,58 @@
 # Security & Hardened Architecture
 
-Modern hardened Kubernetes and lab environments prioritize workload security and least privilege by enforcing strict runtime constraints. This repository is architected to deploy rootless, hardened workloads out of the box without requiring host root privileges.
+This repository deploys **MetalLB** in Kubernetes homelab clusters that enforce the **`restricted` Pod Security Standard (PSS)** cluster-wide, using **Docker Hardened Images (DHI)** and least-privilege defaults.
 
 ---
 
-## Hardened Container Standards (Kubernetes PSS `restricted`)
+## Kubernetes PSS `restricted` & MetalLB Architecture
 
-Under the Kubernetes **Pod Security Admission (PSA)** `restricted` profile and modern hardened container runtimes:
+Kubernetes Pod Security Admission (PSA) `restricted` forbids `hostNetwork: true` and `CAP_NET_RAW`. Because MetalLB is a cluster-level network infrastructure component (like a CNI plugin), its two components have different privilege requirements:
 
-- **Must Run As Non-Root**: The pod specification sets `securityContext.runAsNonRoot: true` with a dedicated non-root UID (`USER 1031` or dynamic non-root UID). Containers cannot execute as UID 0.
-- **Arbitrary Dynamic UIDs**: Workload environments may assign dynamic arbitrary non-root UIDs. Files and directories required at runtime are configured with group 0 permissions (`chgrp -R 0` and `chmod -R g+rwX`) so any non-root UID can execute and access required assets.
-- **Read-Only Root Filesystem**: Containers set `readOnlyRootFilesystem: true` and mount writable `emptyDir` volumes at `/tmp` and `/var/cache/nginx`.
-- **Drop All Capabilities**: The container specification explicitly drops all Linux capabilities (`capabilities.drop: ["ALL"]`).
-- **Disallow Privilege Escalation**: Pods enforce `securityContext.allowPrivilegeEscalation: false` to prevent child processes from acquiring additional privileges.
-- **RuntimeDefault Seccomp**: Workloads enforce `seccompProfile: { type: RuntimeDefault }` to restrict syscalls to safe defaults.
-- **Credential Protection**: Hardened with `automountServiceAccountToken: false` to avoid leaking Kubernetes API tokens to application containers unless explicitly needed.
-- **Unprivileged Ports**: Containers listen on non-privileged ports (> 1024).
-- **Standard Ingress & Storage**: Uses standard Kubernetes `networking.k8s.io/v1` `Ingress` and standard CSI PersistentVolumeClaims.
+1. **`metallb-controller` (Fully PSS `restricted` compliant)**:
+   - Runs as non-root (`runAsNonRoot: true`, UID/GID `65532`).
+   - Uses `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `seccompProfile.type: RuntimeDefault`, and drops `ALL` capabilities.
+   - Uses `dhi.io/metallb-controller:0.16.2-debian13`.
+2. **`metallb-speaker` (Minimal infrastructure privilege)**:
+   - Requires `hostNetwork: true` and `CAP_NET_RAW` to respond to Layer 2 ARP/NDP requests on node interfaces.
+   - Disables both `frrk8s` (`frrk8s.enabled: false`) and legacy FRR (`speaker.frr.enabled: false`) by default, eliminating non-DHI FRR images, `CAP_SYS_ADMIN`, and extra host volumes.
+   - Enforces `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `seccompProfile.type: RuntimeDefault`, and drops `ALL` capabilities before adding only `NET_RAW`.
+   - Uses `dhi.io/metallb-speaker:0.16.2-debian13`.
 
-### Compliance Matrix
+### Namespace Isolation Strategy
 
-| Security Dimension | Restricted Standard Requirement | Implementation in This Repo |
-|---|---|---|
-| **Workload Execution** | Non-root UID (`runAsNonRoot: true`) | Unprivileged container image (`nginx-unprivileged`) + `runAsNonRoot: true` |
-| **Read-Only Root FS** | Immutable container filesystem | `readOnlyRootFilesystem: true` with `emptyDir` mounts (`/tmp`, `/var/cache/nginx`) |
-| **Group Permissions** | GID 0 (`root` group) with `g+rwX` | Configured for arbitrary UIDs and group 0 compatibility |
-| **Capabilities** | Must drop `ALL` capabilities | `capabilities.drop: ["ALL"]` in Helm chart (`deploy/helm/`) |
-| **Privilege Escalation** | Prohibited (`allowPrivilegeEscalation: false`) | Configured in Helm `securityContext` |
-| **Seccomp Profile** | `RuntimeDefault` or `Localhost` | `seccompProfile: { type: RuntimeDefault }` |
-| **Service Account Token** | Disabled unless required | `automountServiceAccountToken: false` in pod spec |
-| **Port Binding** | Unprivileged (> 1024) | Listens on port `8080` |
-| **Ingress Layer** | Standard Kubernetes Ingress | Kubernetes Ingress (`networking.k8s.io/v1`) |
+To preserve `restricted` PSS across all application namespaces while permitting the MetalLB speaker DaemonSet to run:
+
+- Deploy MetalLB into a dedicated `metallb-system` namespace labeled with `pod-security.kubernetes.io/enforce: privileged`.
+- Keep all workload namespaces at `pod-security.kubernetes.io/enforce: restricted`.
+- Do not schedule application workloads inside `metallb-system`.
 
 ---
 
-## Local Environment & Podman Setup
+## Security Compliance Matrix
 
-To ensure containerized applications and Helm charts tested locally run cleanly when deployed to hardened Kubernetes environments, this repository is designed to be used alongside the Podman configuration in [joeckr/dotfiles](https://github.com/joeckr/dotfiles).
+| Component | Image | `runAsNonRoot` | `readOnlyRootFilesystem` | `allowPrivilegeEscalation` | `seccompProfile` | Capabilities | `hostNetwork` |
+|---|---|---|---|---|---|---|---|
+| **Controller** | `dhi.io/metallb-controller:0.16.2-debian13` | `true` (`65532`) | `true` | `false` | `RuntimeDefault` | Drop `ALL` | `false` |
+| **Speaker** | `dhi.io/metallb-speaker:0.16.2-debian13` | `false` (required for `CAP_NET_RAW`) | `true` | `false` | `RuntimeDefault` | Drop `ALL`, add `NET_RAW` | `true` |
 
-The dotfiles repository provides a centralized [`containers.conf`](https://github.com/joeckr/dotfiles/blob/main/containers/containers.conf) (deployed to `~/.config/containers/containers.conf`) that configures Podman to enforce rootless and hardened container runtime restrictions in testing:
+---
 
-| Security Rule | Podman Configuration | Description |
-|---|---|---|
-| **Random UID (`MustRunAsRange`)** | `userns = "auto"` | Allocates dynamic subordinate UID/GID ranges from `/etc/subuid` and `/etc/subgid`. Containers run unprivileged without mapping host root. |
-| **Drop Capabilities** | `default_capabilities = ["NET_BIND_SERVICE"]` | Drops standard root capabilities (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETUID`, `SETGID`, `SYS_CHROOT`, etc.) and permits only `NET_BIND_SERVICE`. |
-| **Disallow Privileged** | `privileged = false` | Disallows privileged container execution by default. |
-| **Seccomp Profile** | `seccomp_profile = "/usr/share/containers/seccomp.json"` | Enforces the runtime default seccomp profile (`RuntimeDefault`). |
-| **Namespace Isolation** | `cgroupns`, `ipcns`, `pidns`, `utsns = "private"` | Enforces private container namespaces (host namespaces are forbidden in restricted profiles). |
+## Docker Hardened Images (DHI)
 
-### macOS Podman Machine Integration
+Both MetalLB components use Docker Hardened Images from `dhi.io`:
 
-On macOS, the dotfiles installer script (`brew/podman.sh`) automates the machine lifecycle:
+- **Minimal attack surface**: Distroless/Debian 13 hardened base with zero-known CVEs and VEX metadata.
+- **Supply chain security**: Signed provenance and SBOMs.
+- **Private registry auth**: Configure `metallb.imagePullSecrets` with a `kubernetes.io/dockerconfigjson` secret for `dhi.io`.
 
-1. Deploys `containers/containers.conf` to `~/.config/containers/containers.conf` on the host.
-2. Initializing `podman machine init` automatically mounts `~/.config/containers` into `/etc/containers` inside the Fedora CoreOS VM.
-3. Automatically symlinks `/etc/containers/containers.conf` to the VM user's config (`~core/.config/containers/containers.conf`) and restarts the Podman API service so all container executions immediately enforce these constraints.
+---
+
+## Trivy IaC Exceptions (`.trivyignore.yaml`)
+
+`trivy config --severity CRITICAL,HIGH --exit-code 1 deploy` scans the rendered Helm chart including the upstream `metallb` subchart. Three path-scoped exceptions are documented in [`.trivyignore.yaml`](../.trivyignore.yaml) (loaded automatically via [`trivy.yaml`](../trivy.yaml)):
+
+| Rule ID | Severity | Scoped Path | Justification |
+|---|---|---|---|
+| `KSV-0114` | CRITICAL | `helm/charts/metallb/templates/rbac.yaml` | Controller ClusterRole manages its own `resourceNames`-scoped `metallb-webhook-configuration` for webhook CA bundle injection. |
+| `KSV-0009` | HIGH | `helm/charts/metallb/templates/speaker.yaml` | Speaker DaemonSet requires `hostNetwork: true` to announce LoadBalancer IPs on node interfaces. |
+| `KSV-0119` | HIGH | `helm/charts/metallb/templates/speaker.yaml` | Speaker requires `CAP_NET_RAW` to send L2 ARP/NDP responses. |

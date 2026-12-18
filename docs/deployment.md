@@ -1,51 +1,85 @@
 # Deployment Methods
 
-This repository keeps [`deploy/helm/`](../deploy/helm/) as the **single source of truth** for the Kubernetes deployment, alongside a root [`compose.yml`](../compose.yml) for fast local iteration.
+This repository keeps [`deploy/helm/`](../deploy/helm/) as the **single source of truth** for deploying MetalLB on Kubernetes using **Docker Hardened Images (DHI)**.
 
 ## Overview
 
 | Method | Path | Target Environment |
 |---|---|---|
-| **Podman / Docker Compose** | [`compose.yml`](../compose.yml) | Local workstation / container runtime |
-| **Helm Chart** | [`deploy/helm/`](../deploy/helm/) | Kubernetes clusters (PSS `restricted` defaults) |
+| **Helm Chart** | [`deploy/helm/`](../deploy/helm/) | Kubernetes homelab clusters enforcing `restricted` PSS |
+| **Podman / Docker Compose** | [`compose.yml`](../compose.yml) | Local DHI `nginx` sample backend (MetalLB itself requires Kubernetes) |
 
 ---
 
-## 1. Local Container (`compose.yml`)
+## 1. Prerequisites (Restricted PSS Homelab)
 
-Use [`compose.yml`](../compose.yml) for rapid local prototyping without a cluster:
+### Create and Label the `metallb-system` Namespace
+
+In a cluster enforcing the `restricted` Pod Security Standard globally, MetalLB must be isolated in its own dedicated infrastructure namespace (`metallb-system`) labeled with `privileged` so the `speaker` DaemonSet can use `hostNetwork` and `CAP_NET_RAW`:
 
 ```sh
-# Start container in detached mode
-mise run compose
+kubectl create namespace metallb-system
+kubectl label namespace metallb-system \
+  pod-security.kubernetes.io/enforce=privileged \
+  pod-security.kubernetes.io/enforce-version=latest \
+  pod-security.kubernetes.io/audit=privileged \
+  pod-security.kubernetes.io/audit-version=latest \
+  pod-security.kubernetes.io/warn=privileged \
+  pod-security.kubernetes.io/warn-version=latest
+```
 
-# Follow logs
-mise run logs
+> Alternatively, set `namespace.create=true` when rendering or applying the chart if you manage the namespace through Helm.
 
-# Stop and remove container
-mise run down
+### Create the `dhi.io` Image Pull Secret
+
+Docker Hardened Images (`dhi.io/metallb-controller` and `dhi.io/metallb-speaker`) require registry credentials in the `metallb-system` namespace:
+
+```sh
+kubectl create secret docker-registry dhi-pull-secret \
+  --namespace metallb-system \
+  --docker-server=dhi.io \
+  --docker-username=<your-dhi-username> \
+  --docker-password=<your-dhi-token>
 ```
 
 ---
 
-## 2. Kubernetes via Helm (`deploy/helm/`)
+## 2. Install MetalLB via Helm (`deploy/helm/`)
 
-The Helm chart under [`deploy/helm/`](../deploy/helm/) provides hardened defaults for Kubernetes clusters enforcing the `restricted` Pod Security Standard:
+### Step 1: Install MetalLB Controller, Speaker, and CRDs
 
-- Parameterized upstream container image (`image:tag`), replica count, and ports.
-- Standard Kubernetes Ingress (`networking.k8s.io/v1`).
-- Non-root execution (`runAsNonRoot: true`), `readOnlyRootFilesystem: true` (with `emptyDir` mounts for `/tmp` and `/var/cache/nginx`), `RuntimeDefault` seccomp profile, and `ALL` capabilities dropped.
-- Control-plane / master node tolerations for compact lab clusters.
+Keep `config.enabled=false` (the default) on the initial install so the MetalLB controller and its validating webhook become Ready before creating `IPAddressPool` and `L2Advertisement` resources:
 
 ```sh
-# Lint and render templates
-mise run helm-l
-mise run helm-t
+mise run helm-d
+helm upgrade --install metallb deploy/helm/ \
+  --namespace metallb-system \
+  --set "metallb.imagePullSecrets[0].name=dhi-pull-secret"
+```
 
-# Install to current kubectl context
-mise run helm-i
+Wait for the controller and speakers to be ready:
 
-# Uninstall release
+```sh
+kubectl -n metallb-system rollout status deployment/metallb-controller
+kubectl -n metallb-system rollout status daemonset/metallb-speaker
+```
+
+### Step 2: Enable Homelab Layer 2 IP Pool & Advertisement
+
+Override `config.ipAddressPools` with a free IP range on your homelab LAN (outside your router's DHCP range) and enable `config.enabled=true`:
+
+```sh
+helm upgrade --install metallb deploy/helm/ \
+  --namespace metallb-system \
+  --set "metallb.imagePullSecrets[0].name=dhi-pull-secret" \
+  --set config.enabled=true \
+  --set "config.ipAddressPools[0].name=homelab-pool" \
+  --set "config.ipAddressPools[0].addresses[0]=192.168.1.240-192.168.1.250"
+```
+
+### Uninstall
+
+```sh
 mise run helm-u
 ```
 

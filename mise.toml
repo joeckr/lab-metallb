@@ -85,20 +85,20 @@ helm lint deploy/helm/
 description = "Render Helm chart templates"
 depends = ["helm-d"]
 run = """
-helm template test deploy/helm/ > rendered.yaml
+helm template metallb deploy/helm/ --namespace metallb-system > rendered.yaml
 """
 
 [tasks.helm-i]
-description = "Install Helm chart"
+description = "Install Helm chart into metallb-system namespace"
 depends = ["helm-d"]
 run = """
-helm install test deploy/helm/
+helm upgrade --install metallb deploy/helm/ --namespace metallb-system
 """
 
 [tasks.helm-u]
-description = "Uninstall Helm chart"
+description = "Uninstall Helm chart from metallb-system namespace"
 run = """
-helm uninstall test
+helm uninstall metallb --namespace metallb-system
 """
 
 [tasks.helm-d]

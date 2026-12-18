@@ -1,46 +1,109 @@
-# Required when pulling from dhi.io or a private registry
-imagePullSecrets: []
+# Optional: manage the MetalLB namespace with Pod Security Admission labels.
+# MetalLB's speaker DaemonSet requires hostNetwork and CAP_NET_RAW (for L2 ARP/NDP),
+# which cannot pass the PSS `restricted` or `baseline` profiles. Clusters enforcing
+# `restricted` PSS cluster-wide must exempt the MetalLB namespace (typically `metallb-system`)
+# with `enforce: privileged` while keeping application namespaces at `restricted`.
+# Leave `create: false` when Helm (`--create-namespace`) or Flux manages the namespace.
+namespace:
+  create: false
+  name: metallb-system
+  podSecurity:
+    enforce: privileged
+    audit: privileged
+    warn: privileged
 
-app:
-  name: lab-service
-  image: dhi.io/nginx
-  tag: "1.30.9-debian13"
-  pullPolicy: IfNotPresent
-  replicaCount: 1
-  port: 8080
-  env: "lab"
-  resources:
-    limits:
-      cpu: 250m
-      memory: 256Mi
-  securityContext:
-    allowPrivilegeEscalation: false
-    readOnlyRootFilesystem: true
-    capabilities:
-      drop:
-        - ALL
-  podSecurityContext:
-    runAsNonRoot: true
-    seccompProfile:
-      type: RuntimeDefault
-    fsGroup: 65532
-  tolerations:
-    - key: "node-role.kubernetes.io/control-plane"
-      operator: "Exists"
-      effect: "NoSchedule"
-    - key: "node-role.kubernetes.io/master"
-      operator: "Exists"
-      effect: "NoSchedule"
+# Declarative MetalLB L2 configuration (IPAddressPool + L2Advertisement).
+# Keep `enabled: false` during initial install so the MetalLB webhook is ready before
+# creating CRs, then enable via `helm upgrade` or a second Flux reconciliation pass.
+config:
+  enabled: false
+  ipAddressPools:
+    - name: homelab-pool
+      addresses:
+        # Replace with a free IP range on your homelab LAN outside your DHCP pool
+        - 192.168.1.240-192.168.1.250
+      autoAssign: true
+  l2Advertisements:
+    - name: homelab-l2
+      ipAddressPools:
+        - homelab-pool
+      # Optional: restrict L2 announcements to specific node interfaces
+      interfaces: []
 
-service:
-  name: lab-service
-  type: ClusterIP
-  port: 8080
+# Upstream MetalLB subchart values (https://metallb.github.io/metallb)
+metallb:
+  # Required when pulling Docker Hardened Images from dhi.io.
+  # Example:
+  #   imagePullSecrets:
+  #     - name: dhi-pull-secret
+  imagePullSecrets: []
 
-ingress:
-  enabled: true
-  name: lab-ingress
-  host: "test.joeckr.dev" # add your own domain
-  className: "nginx"
-  path: /
-  pathType: "Prefix"
+  crds:
+    enabled: true
+    validationFailurePolicy: Fail
+
+  # Disable FRR-K8s and legacy FRR sidecars by default for homelab L2 mode.
+  # This eliminates non-DHI FRR images and removes CAP_SYS_ADMIN / extra host volumes.
+  frrk8s:
+    enabled: false
+
+  controller:
+    enabled: true
+    logLevel: info
+    image:
+      repository: dhi.io/metallb-controller
+      tag: "0.16.2-debian13"
+      pullPolicy: IfNotPresent
+    # Controller runs fully compliant with PSS `restricted`.
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 65532
+      fsGroup: 65532
+      seccompProfile:
+        type: RuntimeDefault
+    resources:
+      requests:
+        cpu: 25m
+        memory: 64Mi
+      limits:
+        cpu: 250m
+        memory: 256Mi
+    tolerations:
+      - key: "node-role.kubernetes.io/control-plane"
+        operator: "Exists"
+        effect: "NoSchedule"
+      - key: "node-role.kubernetes.io/master"
+        operator: "Exists"
+        effect: "NoSchedule"
+
+  speaker:
+    enabled: true
+    logLevel: info
+    tolerateMaster: true
+    image:
+      repository: dhi.io/metallb-speaker
+      tag: "0.16.2-debian13"
+      pullPolicy: IfNotPresent
+    # Speaker requires hostNetwork and CAP_NET_RAW for L2 ARP/NDP announcements.
+    # Enforce RuntimeDefault seccomp and keep FRR disabled to minimize privileges.
+    securityContext:
+      seccompProfile:
+        type: RuntimeDefault
+    resources:
+      requests:
+        cpu: 25m
+        memory: 64Mi
+      limits:
+        cpu: 250m
+        memory: 256Mi
+    frr:
+      enabled: false
+
+  prometheus:
+    scrapeAnnotations: false
+    rbacPrometheus: false
+
+  networkpolicies:
+    enabled: false
+    defaultDeny: false
+    apiPort: 6443
