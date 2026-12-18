@@ -104,6 +104,7 @@ helm uninstall metallb --namespace metallb-system
 [tasks.helm-d]
 description = "Build Helm chart dependencies"
 run = """
+helm repo add metallb https://metallb.github.io/metallb --force-update
 helm dependency build deploy/helm/
 """
 
