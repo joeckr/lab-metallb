@@ -1,0 +1,11 @@
+apiVersion: v2
+name: metallb
+description: Hardened MetalLB Helm chart using DHI images for Kubernetes homelabs enforcing restricted PSS
+type: application
+version: 0.2.1
+appVersion: "0.16.2"
+
+dependencies:
+  - name: metallb
+    version: "0.16.2"
+    repository: "https://metallb.github.io/metallb"

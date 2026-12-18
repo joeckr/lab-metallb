@@ -1,0 +1,22 @@
+{{- if .Values.config.enabled }}
+{{- range .Values.config.ipAddressPools }}
+---
+apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata:
+  name: {{ .name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+    app.kubernetes.io/part-of: {{ $.Chart.Name }}
+spec:
+  addresses:
+    {{- toYaml .addresses | nindent 4 }}
+  {{- if hasKey . "autoAssign" }}
+  autoAssign: {{ .autoAssign }}
+  {{- end }}
+  {{- with .avoidBuggyIPs }}
+  avoidBuggyIPs: {{ . }}
+  {{- end }}
+{{- end }}
+{{- end }}

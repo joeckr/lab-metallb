@@ -1,0 +1,13 @@
+misconfigurations:
+  - id: KSV-0114
+    paths:
+      - helm/charts/metallb/templates/rbac.yaml
+    statement: MetalLB controller manages its own resourceName-scoped metallb-webhook-configuration for TLS CA injection.
+  - id: KSV-0009
+    paths:
+      - helm/charts/metallb/templates/speaker.yaml
+    statement: MetalLB speaker DaemonSet requires hostNetwork to announce LoadBalancer IPs on node network interfaces.
+  - id: KSV-0119
+    paths:
+      - helm/charts/metallb/templates/speaker.yaml
+    statement: MetalLB speaker container requires CAP_NET_RAW to craft and send L2 ARP/NDP packets.
